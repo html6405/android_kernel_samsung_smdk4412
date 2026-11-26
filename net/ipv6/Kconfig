@@ -21,6 +21,13 @@ menuconfig IPV6
 
 if IPV6
 
+config IPV6_LEGACY_IF_INET6_FLAGS
+	bool "Use two-digit IPv6 flags in /proc/net/if_inet6"
+	depends on PROC_FS
+	help
+	  Preserve the two-digit procfs field expected by legacy modem
+	  userspace. Netlink continues to report the full address flags.
+
 config IPV6_PRIVACY
 	bool "IPv6: Privacy Extensions (RFC 3041) support"
 	---help---
