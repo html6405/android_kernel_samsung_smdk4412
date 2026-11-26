@@ -1426,6 +1426,20 @@ int ip6_route_add(struct fib6_config *cfg)
 				goto out;
 
 			grt = rt6_lookup(net, gw_addr, NULL, cfg->fc_ifindex, 1);
+			if (!grt && dev && dev->type == ARPHRD_RAWIP) {
+				struct flowi6 fl6 = {
+					.flowi6_oif = cfg->fc_ifindex,
+					.daddr = *gw_addr,
+				};
+
+				/* Resolve an RMNET gateway in its Android network table. */
+				grt = ip6_pol_route_lookup(net, table, &fl6,
+							  RT6_LOOKUP_F_IFACE);
+				if (grt->dst.error) {
+					dst_release(&grt->dst);
+					grt = NULL;
+				}
+			}
 
 			err = -EHOSTUNREACH;
 			if (!grt)
