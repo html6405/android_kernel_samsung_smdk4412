@@ -569,6 +569,19 @@ static int fib_check_nh(struct fib_config *cfg, struct fib_info *fi,
 			if (fl4.flowi4_scope < RT_SCOPE_LINK)
 				fl4.flowi4_scope = RT_SCOPE_LINK;
 			err = fib_lookup(net, &fl4, &res);
+			if (err && nh->nh_oif) {
+				struct fib_table *main;
+
+				dev = dev_get_by_index_rcu(net, nh->nh_oif);
+				main = fib_get_table(net, RT_TABLE_MAIN);
+				/* RMNET configures the modem's subnet in main. */
+				if (dev && dev->type == ARPHRD_RAWIP && main &&
+				    !fib_table_lookup(main, &fl4, &res, FIB_LOOKUP_NOREF) &&
+				    res.type == RTN_UNICAST &&
+				    FIB_RES_OIF(res) == nh->nh_oif &&
+				    !FIB_RES_GW(res))
+					err = 0;
+			}
 			if (err) {
 				rcu_read_unlock();
 				return err;
