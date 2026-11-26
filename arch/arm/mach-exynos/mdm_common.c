@@ -284,8 +284,16 @@ long mdm_modem_ioctl(struct file *filp, unsigned int cmd,
 		}
 		mdm_drv->mdm_ready = 1;
 
+#ifdef CONFIG_MACH_P4NOTELTE_USA_VZW
+		pr_info("mdm handoff: before transport disconnect\n");
+		print_mdm_gpio_state();
+#endif
 		if (mdm_drv->ops->normal_boot_done_cb != NULL)
 			mdm_drv->ops->normal_boot_done_cb(mdm_drv);
+#ifdef CONFIG_MACH_P4NOTELTE_USA_VZW
+		pr_info("mdm handoff: after transport disconnect\n");
+		print_mdm_gpio_state();
+#endif
 
 		if (!first_boot)
 			complete(&mdm_boot);
@@ -639,7 +647,12 @@ static irqreturn_t mdm_status_change(int irq, void *dev_id)
 {
 	int value = gpio_get_value(mdm_drv->mdm2ap_status_gpio);
 
+#ifdef CONFIG_MACH_P4NOTELTE_USA_VZW
+	pr_info("mdm handoff: status irq, level=%d, boot_done=%d\n",
+		value, mdm_drv->mdm_ready);
+#else
 	pr_debug("%s: mdm sent status change interrupt\n", __func__);
+#endif
 	if (value == 0 && mdm_drv->mdm_ready == 1) {
 		pr_info("%s: unexpected reset external modem\n", __func__);
 		mdm_drv->mdm_unexpected_reset_occurred = 1;

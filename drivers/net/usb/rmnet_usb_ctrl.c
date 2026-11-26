@@ -472,7 +472,7 @@ int rmnet_usb_ctrl_start(struct rmnet_ctrl_dev *dev)
 	int	status = 0;
 
 	mutex_lock(&dev->dev_lock);
-	if (dev->is_opened)
+	if (dev->is_opened && dev->is_connected && dev->intf)
 		status = rmnet_usb_ctrl_start_rx(dev);
 	mutex_unlock(&dev->dev_lock);
 
@@ -729,14 +729,20 @@ static int rmnet_ctl_open(struct inode *inode, struct file *file)
 
 	atomic_inc(&dev->open_cnt);
 
+	mutex_lock(&dev->dev_lock);
+	if (!dev->is_connected || !dev->intf) {
+		retval = -ENODEV;
+		goto unlock;
+	}
 	if (dev->is_opened)
-		goto already_opened;
+		goto opened;
+	mutex_unlock(&dev->dev_lock);
 
 	/*block open to get first response available from mdm*/
 	if (dev->mdm_wait_timeout && !dev->resp_available) {
 		retval = wait_event_interruptible_timeout(
 					dev->open_wait_queue,
-					dev->resp_available,
+					dev->resp_available || !ACCESS_ONCE(dev->is_connected),
 					msecs_to_jiffies(dev->mdm_wait_timeout *
 									1000));
 		if (retval == 0) {
@@ -752,27 +758,34 @@ static int rmnet_ctl_open(struct inode *inode, struct file *file)
 		}
 	}
 
+	mutex_lock(&dev->dev_lock);
+	if (!dev->is_connected || !dev->intf) {
+		retval = -ENODEV;
+		goto unlock;
+	}
+	if (dev->is_opened)
+		goto opened;
 	if (!dev->resp_available) {
-		dev_dbg(dev->devicep, "%s: Connection timedout opening %s\n",
-					__func__, dev->name);
-		atomic_dec(&dev->open_cnt);
-		return -ETIMEDOUT;
+		retval = -ETIMEDOUT;
+		goto unlock;
 	}
 
-	mutex_lock(&dev->dev_lock);
 	dev->is_opened = 1;
-	mutex_unlock(&dev->dev_lock);
-
 	udev = interface_to_usbdev(dev->intf);
 	if (dev->rx_stop_by_close &&
 				udev->dev.power.runtime_status == RPM_ACTIVE)
 		rmnet_usb_ctrl_start_rx(dev);
 
-already_opened:
+opened:
 	file->private_data = dev;
-	DBG("%s: Open called for %s\n", __func__, dev->name);
-
-	return 0;
+	retval = 0;
+unlock:
+	mutex_unlock(&dev->dev_lock);
+	if (retval)
+		atomic_dec(&dev->open_cnt);
+	else
+		DBG("%s: Open called for %s\n", __func__, dev->name);
+	return retval;
 }
 
 static int rmnet_ctl_release(struct inode *inode, struct file *file)
@@ -1294,15 +1307,23 @@ int rmnet_usb_ctrl_probe(struct usb_interface *intf,
 
 void rmnet_usb_ctrl_disconnect(struct rmnet_ctrl_dev *dev)
 {
-	rmnet_usb_ctrl_stop_rx(dev);
-
 	mutex_lock(&dev->dev_lock);
 
 	/*TBD: for now just update CD status*/
 	dev->cbits_tolocal = ~ACM_CTRL_CD;
 
 	dev->cbits_tomdm = ~ACM_CTRL_DTR;
+	/* Block new opens and RX starts before draining callbacks. */
 	dev->is_connected = false;
+	mutex_unlock(&dev->dev_lock);
+	wake_up(&dev->open_wait_queue);
+
+	/* Keep intf valid and block interrupt URB resubmission during drain. */
+	usb_poison_urb(dev->inturb);
+	usb_kill_urb(dev->rcvurb);
+
+	mutex_lock(&dev->dev_lock);
+	dev->resp_available = false;
 	dev->intf = NULL;
 	mutex_unlock(&dev->dev_lock);
 
@@ -1508,81 +1529,15 @@ int rmnet_usb_ctrl_init(void)
 			goto error2;
 		}
 
-		for (n = 0; n < insts_per_dev; n++) {
-			dev = &ctrl_devs[i][n];
-
-			/*for debug purpose*/
-			snprintf(dev->name, CTRL_DEV_MAX_LEN, "%s%d",
-				 rmnet_dev_names[i], n);
-
-			dev->wq = create_singlethread_workqueue(dev->name);
-			if (!dev->wq) {
-				pr_err("unable to allocate workqueue");
-				kfree(dev);
-				return -ENOMEM;
-			}
-
-			dev->ch_id = n;
-
-			mutex_init(&dev->dev_lock);
-			spin_lock_init(&dev->rx_lock);
-			init_waitqueue_head(&dev->read_wait_queue);
-			init_waitqueue_head(&dev->open_wait_queue);
-			INIT_LIST_HEAD(&dev->rx_list);
-			init_usb_anchor(&dev->tx_submitted);
-			init_usb_anchor(&dev->rx_submitted);
-			INIT_WORK(&dev->get_encap_work, get_encap_work);
-
-			cdev_init(&dev->cdev, &ctrldev_fops);
-			dev->cdev.owner = THIS_MODULE;
-
-			status = cdev_add(&dev->cdev, (ctrldev_num[i] + n), 1);
-			if (status) {
-				pr_err("%s: cdev_add() ret %i\n", __func__,
-					status);
-				destroy_workqueue(dev->wq);
-				kfree(dev);
-				return status;
-			}
-
-			dev->devicep = device_create(ctrldev_classp[i], NULL,
-						     (ctrldev_num[i] + n), NULL,
-						     "%s%d", rmnet_dev_names[i],
-						     n);
-			if (IS_ERR(dev->devicep)) {
-				long status = PTR_ERR(dev->devicep);
-				pr_err("%s: device_create() returned %ld\n",
-					__func__, status);
-				cdev_del(&dev->cdev);
-				destroy_workqueue(dev->wq);
-				kfree(dev);
-				return status;
-			}
-
-			/*create /sys/class/hsicctl/hsicctlx/modem_wait*/
-			status = device_create_file(dev->devicep,
-						    &dev_attr_modem_wait);
-			if (status) {
-				device_destroy(dev->devicep->class,
-					       dev->devicep->devt);
-				cdev_del(&dev->cdev);
-				destroy_workqueue(dev->wq);
-				kfree(dev);
-				return status;
-			}
-			dev_set_drvdata(dev->devicep, dev);
-
-			status = rmnet_usb_ctrl_alloc_rx(dev);
-			if (status) {
-				device_remove_file(dev->devicep,
-						   &dev_attr_modem_wait);
-				device_destroy(dev->devicep->class,
-					       dev->devicep->devt);
-				cdev_del(&dev->cdev);
-				destroy_workqueue(dev->wq);
-				kfree(dev);
-				return status;
-			}
+		/*create /sys/class/hsicctl/hsicctlx/modem_wait*/
+		status = device_create_file(ctrl_dev[n]->devicep,
+					&dev_attr_modem_wait);
+		if (status) {
+			device_destroy(ctrldev_classp,
+				MKDEV(MAJOR(ctrldev_num), n));
+			cdev_del(&ctrl_dev[n]->cdev);
+			kfree(ctrl_dev[n]);
+			goto error2;
 		}
 		dev_set_drvdata(ctrl_dev[n]->devicep, ctrl_dev[n]);
 	}
