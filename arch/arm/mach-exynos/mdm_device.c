@@ -1,3 +1,4 @@
+#include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/gpio.h>
@@ -12,6 +13,11 @@
 #include <linux/cpufreq_pegasusq.h>
 #include <mach/cpufreq.h>
 #include <mach/dev.h>
+
+#ifdef CONFIG_MACH_P4NOTELTE_USA_VZW
+static bool defer_early_power_on = true;
+module_param(defer_early_power_on, bool, 0444);
+#endif
 
 static struct resource mdm_resources[] = {
 	{
@@ -235,6 +241,12 @@ static int __init init_mdm_modem(void)
 		mdm_platform_data.sim_polarity = 0;
 	else
 		mdm_platform_data.sim_polarity = 1;
+#endif
+#ifdef CONFIG_MACH_P4NOTELTE_USA_VZW
+	if (defer_early_power_on) {
+		mdm_platform_data.early_power_on = 0;
+		pr_info("mdm: defer first reset until QCKS requests power\n");
+	}
 #endif
 	mdm_device.dev.platform_data = &mdm_platform_data;
 	ret = platform_device_register(&mdm_device);
