@@ -796,16 +796,27 @@ void __init iotable_init(struct map_desc *io_desc, int nr)
 		create_mapping(io_desc + i);
 }
 
-static void * __initdata vmalloc_min = (void *)(VMALLOC_END - SZ_128M);
+static void * __initdata vmalloc_min =
+	(void *)(VMALLOC_END - (240 << 20) - VMALLOC_OFFSET);
 
 /*
  * vmalloc=size forces the vmalloc area to be exactly 'size'
  * bytes. This can be used to increase (or decrease) the vmalloc
- * area - the default is 128m.
+ * area - the default is 240m.
  */
 static int __init early_vmalloc(char *arg)
 {
 	unsigned long vmalloc_reserve = memparse(arg, NULL);
+	/*
+	 * Ignore the legacy Samsung bootloader vmalloc=144M argument.
+	 * Some devices may use different vmalloc values, so only ignore
+	 * the known 144M value and keep the 240M kernel default instead.
+	 */
+	if (vmalloc_reserve == (144 << 20)) {
+		printk(KERN_INFO
+			"Ignoring legacy bootloader vmalloc=144M, using 240MB default\n");
+		return 0;
+	}
 
 	if (vmalloc_reserve < SZ_16M) {
 		vmalloc_reserve = SZ_16M;
