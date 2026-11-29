@@ -91,6 +91,11 @@ DECLARE_COMPLETION(mdm_boot);
 DECLARE_COMPLETION(mdm_ram_dumps);
 
 static int first_boot = 1;
+#ifdef CONFIG_MACH_P4NOTELTE_USA_VZW
+static atomic_t first_ready_notification = ATOMIC_INIT(1);
+static unsigned int initial_ready_timeout_ms = MDM2AP_STATUS_TIMEOUT_MS;
+module_param(initial_ready_timeout_ms, uint, 0444);
+#endif
 
 #define RD_BUF_SIZE			100
 #define SFR_MAX_RETRIES		10
@@ -251,6 +256,7 @@ long mdm_modem_ioctl(struct file *filp, unsigned int cmd,
 				unsigned long arg)
 {
 	int status, ret = 0;
+	unsigned int ready_timeout_ms = MDM2AP_STATUS_TIMEOUT_MS;
 
 	if (_IOC_TYPE(cmd) != CHARM_CODE) {
 		pr_err("%s: invalid ioctl code\n", __func__);
@@ -274,7 +280,13 @@ long mdm_modem_ioctl(struct file *filp, unsigned int cmd,
 		break;
 	case NORMAL_BOOT_DONE:
 		pr_info("%s: check if mdm is booted up\n", __func__);
-		get_user(status, (unsigned long __user *) arg);
+		if (get_user(status, (unsigned long __user *) arg))
+			return -EFAULT;
+#ifdef CONFIG_MACH_P4NOTELTE_USA_VZW
+		if (atomic_xchg(&first_ready_notification, 0))
+			ready_timeout_ms = clamp_t(unsigned int, initial_ready_timeout_ms,
+						   30000, MDM2AP_STATUS_TIMEOUT_MS);
+#endif
 		if (status) {
 			pr_debug("%s: normal boot failed\n", __func__);
 			mdm_drv->mdm_boot_status = -EIO;
@@ -295,9 +307,11 @@ long mdm_modem_ioctl(struct file *filp, unsigned int cmd,
 		/* If bootup succeeded, start a timer to check that the
 		 * mdm2ap_status gpio goes high.
 		 */
-		if (!status && gpio_get_value(mdm_drv->mdm2ap_status_gpio) == 0)
-			schedule_delayed_work(&mdm2ap_status_check_work,
-				msecs_to_jiffies(MDM2AP_STATUS_TIMEOUT_MS));
+		if (!status && gpio_get_value(mdm_drv->mdm2ap_status_gpio) == 0 &&
+		    schedule_delayed_work(&mdm2ap_status_check_work,
+					  msecs_to_jiffies(ready_timeout_ms)))
+			pr_info("%s: awaiting Modem Ready for %u ms\n",
+				__func__, ready_timeout_ms);
 		break;
 	case RAM_DUMP_DONE:
 		pr_info("%s: mdm done collecting RAM dumps\n", __func__);
