@@ -252,13 +252,6 @@ static void mdm_power_on_common(struct mdm_modem_drv *mdm_drv)
 {
 	power_on_count++;
 
-	/* this gpio will be used to indicate apq readiness,
-	 * de-assert it now so that it can be asserted later.
-	 * May not be used.
-	 */
-	if (mdm_drv->ap2mdm_wakeup_gpio > 0)
-		gpio_direction_output(mdm_drv->ap2mdm_wakeup_gpio, 0);
-
 	/*
 	 * If we did an "early power on" then ignore the very next
 	 * power-on request because it would the be first request from
@@ -267,6 +260,13 @@ static void mdm_power_on_common(struct mdm_modem_drv *mdm_drv)
 	if (mdm_drv->pdata->early_power_on &&
 			(power_on_count == 2))
 		return;
+
+	/* this gpio will be used to indicate apq readiness,
+	 * de-assert it now so that it can be asserted later.
+	 * May not be used.
+	 */
+	if (mdm_drv->ap2mdm_wakeup_gpio > 0)
+		gpio_direction_output(mdm_drv->ap2mdm_wakeup_gpio, 0);
 
 	if (power_on_count == 1)
 		mdm_do_first_power_on(mdm_drv);
