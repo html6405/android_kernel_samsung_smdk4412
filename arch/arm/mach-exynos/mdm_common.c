@@ -274,7 +274,8 @@ long mdm_modem_ioctl(struct file *filp, unsigned int cmd,
 		break;
 	case NORMAL_BOOT_DONE:
 		pr_info("%s: check if mdm is booted up\n", __func__);
-		get_user(status, (unsigned long __user *) arg);
+		if (get_user(status, (unsigned long __user *) arg))
+			return -EFAULT;
 		if (status) {
 			pr_debug("%s: normal boot failed\n", __func__);
 			mdm_drv->mdm_boot_status = -EIO;
