@@ -220,6 +220,18 @@ struct synaptics_platform_data {
 };
 
 struct synaptics_drv_data {
+#ifdef CONFIG_MACH_KONA
+	struct mutex dt2w_lock;
+	struct delayed_work dt2w_work;
+	struct work_struct dt2w_power_work;
+	struct wake_lock dt2w_wake;
+	bool dt2w_enabled, dt2w_active, dt2w_down, dt2w_first, dt2w_invalid;
+	bool dt2w_charging, dt2w_power_known;
+	unsigned int dt2w_timeout;
+	int dt2w_cable_state;
+	unsigned long dt2w_deadline, dt2w_press, dt2w_release;
+	u16 dt2w_x, dt2w_y;
+#endif
 	struct i2c_client	*client;
 	struct device *dev;
 	struct input_dev	*input;
@@ -287,6 +299,11 @@ struct synaptics_drv_data {
 };
 
 extern struct class *sec_class;
+#ifdef CONFIG_MACH_KONA
+extern struct device_attribute dev_attr_dt2w_enable;
+extern struct device_attribute dev_attr_dt2w_timeout;
+#endif
+
 extern int set_tsp_sysfs(struct synaptics_drv_data *data);
 extern void remove_tsp_sysfs(struct synaptics_drv_data *data);
 extern int synaptics_fw_updater(struct synaptics_drv_data *data,
