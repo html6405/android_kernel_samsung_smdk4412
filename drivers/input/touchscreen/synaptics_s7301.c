@@ -14,6 +14,13 @@
  */
 
 #include <linux/synaptics_s7301.h>
+#include <linux/ratelimit.h>
+#include <linux/power_supply.h>
+
+#ifdef CONFIG_MACH_KONA
+static void synaptics_dt2w_work(struct work_struct *work);
+static void synaptics_dt2w_power_work(struct work_struct *work);
+#endif
 
 #define REPORT_MT_NOZ(x, y, w_max, w_min) \
 do {     \
@@ -367,7 +374,13 @@ static void inform_charger_connection(struct charger_callbacks *cb, int mode)
 	struct synaptics_drv_data *data = container_of(cb,
 			struct synaptics_drv_data, callbacks);
 
-	data->charger_connection = !!mode;
+	WRITE_ONCE(data->charger_connection, !!mode);
+#ifdef CONFIG_MACH_KONA
+	/* The battery callback may not sleep: all controller work is deferred. */
+	WRITE_ONCE(data->dt2w_cable_state, !!mode);
+	if (READ_ONCE(data->ready))
+		schedule_work(&data->dt2w_power_work);
+#endif
 	if (data->ready) {
 #if !defined(CONFIG_MACH_KONA)
 		set_charger_connection_bit(data);
@@ -516,7 +529,11 @@ static int check_interrupt_status(struct synaptics_drv_data *data,
 
 #if defined(CONFIG_TOUCHSCREEN_SYNAPTICS_S7301_KEYS)
 	/* check button */
-	if ((tmp & 0x10) != 0) {
+	if ((tmp & 0x10) != 0
+#ifdef CONFIG_MACH_KONA
+	    && !data->dt2w_active
+#endif
+	   ) {
 		synaptics_ts_check_buttons(data);
 	}
 #endif
@@ -828,11 +845,207 @@ static void synaptics_ts_read_points(struct synaptics_drv_data *data,
 #endif
 #endif
 
+#ifdef CONFIG_MACH_KONA
+/* Software recognition: no undocumented F11 gesture registers are programmed.
+ * GPIO wake from full suspend is not assumed. Keep suspend blocked only while
+ * scanning, like the N80xx gesture window; normal touches are never forwarded.
+ */
+static void synaptics_dt2w_points(struct synaptics_drv_data *data, u32 status)
+{
+	struct finger_data p;
+	unsigned long now = jiffies;
+	int id, count = 0, selected = 0;
+	u16 x, y;
+
+	for (id = 0; id < MAX_TOUCH_NUM; id++) {
+		if (((status >> (id * 2)) & 3) == 3) {
+			data->dt2w_first = data->dt2w_down = false;
+			data->dt2w_invalid = true;
+			return;
+		}
+		if ((status >> (id * 2)) & 3) {
+			count++;
+			selected = id;
+		}
+	}
+	if (count > 1) {
+		data->dt2w_first = data->dt2w_down = false;
+		data->dt2w_invalid = true;
+		return;
+	}
+	if (!count) {
+		/* Idle all-up reports are not another finger release. */
+		if (!data->dt2w_down) {
+			data->dt2w_invalid = false;
+			return;
+		}
+		if (data->dt2w_down && !data->dt2w_invalid &&
+		    time_after_eq(now, data->dt2w_press + msecs_to_jiffies(20)) &&
+		    time_before_eq(now, data->dt2w_press + msecs_to_jiffies(180))) {
+			if (data->dt2w_first &&
+			    time_before_eq(now, data->dt2w_release + msecs_to_jiffies(400))) {
+				pr_info_ratelimited("s7301_dt2w: wake gesture accepted\n");
+				input_report_key(data->input, KEY_WAKEUP, 1);
+				input_sync(data->input);
+				input_report_key(data->input, KEY_WAKEUP, 0);
+				input_sync(data->input);
+				data->dt2w_first = false;
+			} else {
+				data->dt2w_first = true;
+				data->dt2w_release = now;
+			}
+		} else {
+			data->dt2w_first = false;
+		}
+		data->dt2w_down = false;
+		data->dt2w_invalid = false;
+		return;
+	}
+	if (synaptics_ts_read_block(data, data->f11.data_base_addr + 3 +
+		selected * sizeof(p), (u8 *)&p, 5) < 0) {
+		data->dt2w_first = data->dt2w_down = false;
+		data->dt2w_invalid = true;
+		return;
+	}
+	x = (p.x_msb << 4) + (p.xy_lsb & 15);
+	y = (p.y_msb << 4) + (p.xy_lsb >> 4);
+	if (!data->dt2w_down) {
+		if (!data->dt2w_first ||
+		    time_after(now, data->dt2w_release + msecs_to_jiffies(400)) ||
+		    abs((int)x - data->dt2w_x) > 100 ||
+		    abs((int)y - data->dt2w_y) > 100)
+			data->dt2w_first = false;
+		data->dt2w_x = x;
+		data->dt2w_y = y;
+		data->dt2w_press = now;
+		data->dt2w_down = true;
+	} else if (abs((int)x - data->dt2w_x) > 100 ||
+		   abs((int)y - data->dt2w_y) > 100) {
+		/* A drag cannot become a tap when it is released. */
+		data->dt2w_first = false;
+		data->dt2w_invalid = true;
+	}
+}
+
+/* Caller holds dt2w_lock; IRQ handler never takes it. */
+static void synaptics_dt2w_window(struct synaptics_drv_data *data)
+{
+	cancel_delayed_work(&data->dt2w_work);
+	data->dt2w_deadline = 0;
+	if (data->dt2w_active && !data->dt2w_charging && data->dt2w_timeout) {
+		data->dt2w_deadline = jiffies + data->dt2w_timeout * HZ;
+		schedule_delayed_work(&data->dt2w_work, data->dt2w_timeout * HZ);
+	}
+}
+
+static void synaptics_dt2w_work(struct work_struct *work)
+{
+	struct synaptics_drv_data *data = container_of(work,
+		struct synaptics_drv_data, dt2w_work.work);
+	bool charging;
+	int cable;
+
+	mutex_lock(&data->dt2w_lock);
+	cable = READ_ONCE(data->dt2w_cable_state);
+	charging = cable < 0 ? power_supply_is_system_supplied() > 0 : cable;
+	if (!data->fb_suspended)
+		goto out;
+	if (!data->dt2w_power_known || charging != data->dt2w_charging) {
+		data->dt2w_power_known = true;
+		data->dt2w_charging = charging;
+		if (charging && data->dt2w_enabled && !data->dt2w_active) {
+			wake_lock(&data->dt2w_wake);
+			if (data->pdata->set_power(1) < 0) {
+				wake_unlock(&data->dt2w_wake);
+				goto out;
+			}
+			msleep(200);
+			data->suspend = false;
+			data->dt2w_first = data->dt2w_down = data->dt2w_invalid = false;
+			data->dt2w_active = true;
+			enable_irq(data->client->irq);
+		}
+		synaptics_dt2w_window(data);
+	} else if (data->dt2w_active && !charging && data->dt2w_deadline) {
+		if (time_before(jiffies, data->dt2w_deadline)) {
+			schedule_delayed_work(&data->dt2w_work,
+				data->dt2w_deadline - jiffies);
+		} else {
+			disable_irq(data->client->irq);
+			data->dt2w_active = false;
+			data->pdata->set_power(0);
+			data->suspend = true;
+			wake_unlock(&data->dt2w_wake);
+		}
+	}
+ out:
+	mutex_unlock(&data->dt2w_lock);
+}
+
+static void synaptics_dt2w_power_work(struct work_struct *work)
+{
+	struct synaptics_drv_data *data = container_of(work,
+		struct synaptics_drv_data, dt2w_power_work);
+	cancel_delayed_work_sync(&data->dt2w_work);
+	synaptics_dt2w_work(&data->dt2w_work.work);
+}
+
+static ssize_t dt2w_enable_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct synaptics_drv_data *data = dev_get_drvdata(dev);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", data->dt2w_enabled);
+}
+static ssize_t dt2w_enable_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct synaptics_drv_data *data = dev_get_drvdata(dev);
+	unsigned int value;
+	if (kstrtouint(buf, 10, &value) || value > 1)
+		return -EINVAL;
+	mutex_lock(&data->dt2w_lock);
+	data->dt2w_enabled = value;
+	mutex_unlock(&data->dt2w_lock);
+	return count;
+}
+static ssize_t dt2w_timeout_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	struct synaptics_drv_data *data = dev_get_drvdata(dev);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", data->dt2w_timeout);
+}
+static ssize_t dt2w_timeout_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct synaptics_drv_data *data = dev_get_drvdata(dev);
+	unsigned int value;
+	if (kstrtouint(buf, 10, &value) || value > 86400)
+		return -EINVAL;
+	mutex_lock(&data->dt2w_lock);
+	data->dt2w_timeout = value;
+	mutex_unlock(&data->dt2w_lock);
+	return count;
+}
+DEVICE_ATTR(dt2w_enable, 0664, dt2w_enable_show, dt2w_enable_store);
+DEVICE_ATTR(dt2w_timeout, 0664, dt2w_timeout_show, dt2w_timeout_store);
+#endif
+
 static irqreturn_t synaptics_ts_irq_handler(int irq, void *_data)
 {
 	struct synaptics_drv_data *data = (struct synaptics_drv_data *)_data;
 	u32 finger_status = 0;
-	if (check_interrupt_status(data, &finger_status) == 1)
+	int status = check_interrupt_status(data, &finger_status);
+
+#ifdef CONFIG_MACH_KONA
+	if (data->dt2w_active) {
+		pr_info_ratelimited("s7301_dt2w: irq status=%d fingers=%#x\n",
+				    status, finger_status);
+		if (status == 1)
+			synaptics_dt2w_points(data, finger_status);
+		return IRQ_HANDLED;
+	}
+#endif
+	if (status == 1)
 		synaptics_ts_read_points(data, finger_status);
 	return IRQ_HANDLED;
 }
@@ -844,10 +1057,27 @@ static void synaptics_ts_fb_suspend(struct synaptics_drv_data *data)
         		return;
 
 #if defined(CONFIG_MACH_KONA)
-	disable_irq(data->client->irq);
+	cancel_delayed_work_sync(&data->resume_dwork);
+	mutex_lock(&data->dt2w_lock);
+	if (!data->suspend)
+		disable_irq(data->client->irq);
 	forced_release_fingers(data);
-
-	data->pdata->set_power(0);
+	data->fb_suspended = true;
+	data->dt2w_first = data->dt2w_down = data->dt2w_invalid = false;
+	data->dt2w_charging = READ_ONCE(data->dt2w_cable_state) < 0 ?
+		power_supply_is_system_supplied() > 0 :
+		READ_ONCE(data->dt2w_cable_state);
+	data->dt2w_power_known = true;
+	if (data->dt2w_enabled && !data->suspend) {
+		wake_lock(&data->dt2w_wake);
+		data->dt2w_active = true;
+		synaptics_dt2w_window(data);
+		enable_irq(data->client->irq);
+	} else {
+		data->pdata->set_power(0);
+		data->suspend = true;
+	}
+	mutex_unlock(&data->dt2w_lock);
 
 #else
 	printk(KERN_DEBUG "[TSP] %s\n", __func__);
@@ -874,11 +1104,23 @@ static void synaptics_ts_fb_resume(struct synaptics_drv_data *data)
 	printk(KERN_DEBUG "[TSP] %s\n", __func__);
 
 #if defined(CONFIG_MACH_KONA)
-	/* turned on tsp power */
-	data->pdata->set_power(1);
-
-	mdelay(200);
+	cancel_work_sync(&data->dt2w_power_work);
+	cancel_delayed_work_sync(&data->dt2w_work);
+	mutex_lock(&data->dt2w_lock);
+	if (data->dt2w_active) {
+		disable_irq(data->client->irq);
+		data->dt2w_active = false;
+		data->dt2w_first = data->dt2w_down = false;
+	} else {
+		/* turned on tsp power */
+		data->pdata->set_power(1);
+		msleep(200);
+	}
+	data->suspend = false;
+	data->fb_suspended = false;
 	enable_irq(data->client->irq);
+	wake_unlock(&data->dt2w_wake);
+	mutex_unlock(&data->dt2w_lock);
 #else
 	if (data->suspend) {
 		if (data->pdata->set_power(1))
@@ -1074,6 +1316,14 @@ static int __init synaptics_ts_probe(struct i2c_client *client,
 	if (pdata->swap_xy)
 		swap(pdata->x_line, pdata->y_line);
 
+#ifdef CONFIG_MACH_KONA
+	mutex_init(&ddata->dt2w_lock);
+	INIT_DELAYED_WORK(&ddata->dt2w_work, synaptics_dt2w_work);
+	INIT_WORK(&ddata->dt2w_power_work, synaptics_dt2w_power_work);
+	wake_lock_init(&ddata->dt2w_wake, WAKE_LOCK_SUSPEND, "s7301_dt2w");
+	ddata->dt2w_timeout = 300;
+	ddata->dt2w_cable_state = -1;
+#endif
 	/* Register callbacks */
 	/* To inform tsp , charger connection status*/
 	ddata->callbacks.inform_charger = inform_charger_connection;
@@ -1090,6 +1340,9 @@ static int __init synaptics_ts_probe(struct i2c_client *client,
 	}
 
 	ddata->input = input;
+#ifdef CONFIG_MACH_KONA
+	input_set_capability(input, EV_KEY, KEY_WAKEUP);
+#endif
 	input_set_drvdata(input, ddata);
 
 #if 0
@@ -1166,7 +1419,10 @@ static int __init synaptics_ts_probe(struct i2c_client *client,
 #if !defined(CONFIG_MACH_KONA)
 	INIT_DELAYED_WORK(&ddata->noti_dwork, synaptics_ts_noti_dwork);
 #endif
+
+#ifndef CONFIG_MACH_KONA
 	schedule_delayed_work(&ddata->init_dwork, HZ);
+#endif
 
 #if defined(CONFIG_TOUCHSCREEN_SYNAPTICS_S7301_WORKAROUND)
     pdata->hw_reset();
@@ -1181,13 +1437,32 @@ static int __init synaptics_ts_probe(struct i2c_client *client,
 		goto err_make_sysfs_failed;
 	}
 
+#ifdef CONFIG_MACH_KONA
+	/* Publish sysfs before asynchronous IRQ/FB registration can start. */
+	schedule_delayed_work(&ddata->init_dwork, HZ);
+#endif
 	return 0;
 
 err_make_sysfs_failed:
+#ifdef CONFIG_MACH_KONA
+	cancel_delayed_work_sync(&ddata->init_dwork);
+	cancel_delayed_work_sync(&ddata->resume_dwork);
+#endif
 	input_unregister_device(input);
+#ifdef CONFIG_MACH_KONA
+	goto err_input_dev_alloc_failed;
+#endif
 err_input_register_device_failed:
 	input_free_device(input);
 err_input_dev_alloc_failed:
+#ifdef CONFIG_MACH_KONA
+	if (pdata->register_cb)
+		pdata->register_cb(NULL);
+	cancel_work_sync(&ddata->dt2w_power_work);
+	cancel_delayed_work_sync(&ddata->dt2w_work);
+	wake_unlock(&ddata->dt2w_wake);
+	wake_lock_destroy(&ddata->dt2w_wake);
+#endif
 err_pdata:
 	kfree(ddata);
 err_alloc_data_failed:
@@ -1199,7 +1474,19 @@ static int synaptics_ts_remove(struct i2c_client *client)
 {
 	struct synaptics_drv_data *data = i2c_get_clientdata(client);
 
+#ifdef CONFIG_MACH_KONA
+	cancel_delayed_work_sync(&data->init_dwork);
+	cancel_delayed_work_sync(&data->resume_dwork);
+#endif
 	fb_unregister_client(&data->fb_notif);
+#ifdef CONFIG_MACH_KONA
+	if (data->pdata->register_cb)
+		data->pdata->register_cb(NULL);
+	cancel_work_sync(&data->dt2w_power_work);
+	cancel_delayed_work_sync(&data->dt2w_work);
+	wake_unlock(&data->dt2w_wake);
+	wake_lock_destroy(&data->dt2w_wake);
+#endif
 	free_irq(client->irq, data);
 	remove_tsp_sysfs(data);
 	input_unregister_device(data->input);

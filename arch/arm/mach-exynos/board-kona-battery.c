@@ -21,6 +21,7 @@
 #include <linux/regulator/machine.h>
 
 #include <mach/gpio-rev00-kona.h>
+#include <mach/kona-input.h>
 
 #include <linux/battery/sec_battery.h>
 #include <linux/battery/sec_fuelgauge.h>
@@ -201,7 +202,10 @@ static bool sec_bat_check_cable_result_callback(int cable_type)
 		ret = false;
 		break;
 	}
-	/* omap4_kona_tsp_ta_detect(cable_type); */
+#ifdef CONFIG_TOUCHSCREEN_SYNAPTICS_S7301
+	if (ret)
+		synaptics_ts_charger_infom(cable_type != POWER_SUPPLY_TYPE_BATTERY);
+#endif
 
 	return ret;
 }

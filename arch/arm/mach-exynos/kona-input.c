@@ -16,6 +16,7 @@
 #include <plat/gpio-cfg.h>
 #include <plat/iic.h>
 #include <linux/regulator/consumer.h>
+#include <linux/spinlock.h>
 
 static u32 hw_rev;
 
@@ -28,16 +29,26 @@ EXPORT(ts_powered_on);
 #include <linux/synaptics_s7301.h>
 static bool have_tsp_ldo;
 static struct charger_callbacks *charger_callbacks;
+static DEFINE_SPINLOCK(charger_callbacks_lock);
 
 void synaptics_ts_charger_infom(bool en)
 {
+	unsigned long flags;
+
+	/* Kona's callback only queues work, and must remain non-sleeping. */
+	spin_lock_irqsave(&charger_callbacks_lock, flags);
 	if (charger_callbacks && charger_callbacks->inform_charger)
 		charger_callbacks->inform_charger(charger_callbacks, en);
+	spin_unlock_irqrestore(&charger_callbacks_lock, flags);
 }
 
 static void synaptics_ts_register_callback(struct charger_callbacks *cb)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&charger_callbacks_lock, flags);
 	charger_callbacks = cb;
+	spin_unlock_irqrestore(&charger_callbacks_lock, flags);
 	printk(KERN_DEBUG "[TSP] %s\n", __func__);
 }
 
