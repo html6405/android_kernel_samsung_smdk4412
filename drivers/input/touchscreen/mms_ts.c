@@ -39,6 +39,9 @@
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
+#ifdef CONFIG_MACH_M3
+#include "melfas_dt2w.h"
+#endif
 #include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -236,6 +239,10 @@ struct tsp_callbacks {
 };
 
 struct mms_ts_info {
+#ifdef CONFIG_MACH_M3
+	struct melfas_dt2w dt2w;
+	struct device *dt2w_factory_dev;
+#endif
 	struct i2c_client *client;
 	struct input_dev *input_dev;
 	char phys[32];
@@ -290,6 +297,28 @@ struct mms_ts_info {
 	bool ft_flag;
 #endif				/* SEC_TSP_FACTORY_TEST */
 };
+
+#ifdef CONFIG_MACH_M3
+static int mms_ts_suspend(struct device *dev);
+static int mms_ts_resume(struct device *dev);
+static void release_all_fingers(struct mms_ts_info *info);
+static void dt2w_release_all(void *owner)
+{
+ release_all_fingers(owner);
+}
+MELFAS_DT2W_ATTRIBUTES;
+static void stop_melfas_dt2w(struct mms_ts_info *info)
+{
+ if (info && info->dt2w.initialized) {
+  if (info->register_cb)
+   info->register_cb(NULL);
+  melfas_dt2w_destroy(&info->dt2w);
+ }
+}
+#endif
+
+
+
 
 struct mms_fw_image {
 	__le32 hdr_len;
@@ -563,7 +592,13 @@ static void melfas_ta_cb(struct tsp_callbacks *cb, bool ta_status)
 
 	dev_notice(&client->dev, "%s\n", __func__);
 
+#ifdef CONFIG_MACH_M3
+	mutex_lock(&info->dt2w.lock);
+#endif
 	info->ta_status = ta_status;
+#ifdef CONFIG_MACH_M3
+	info->dt2w.cable = ta_status;
+#endif
 
 	if (info->enabled) {
 		if (info->ta_status) {
@@ -575,6 +610,11 @@ static void melfas_ta_cb(struct tsp_callbacks *cb, bool ta_status)
 		}
 		mms_set_noise_mode(info);
 	}
+
+#ifdef CONFIG_MACH_M3
+	schedule_work(&info->dt2w.cable_work);
+	mutex_unlock(&info->dt2w.lock);
+#endif
 }
 
 static irqreturn_t mms_ts_interrupt(int irq, void *dev_id)
@@ -612,6 +652,9 @@ static irqreturn_t mms_ts_interrupt(int irq, void *dev_id)
 
 		if (i == 50) {
 			dev_dbg(&client->dev, "i2c failed... reset!!\n");
+#ifdef CONFIG_MACH_M3
+			melfas_dt2w_clear(&info->dt2w);
+#endif
 			reset_mms_ts(info);
 			goto out;
 		}
@@ -642,7 +685,10 @@ static irqreturn_t mms_ts_interrupt(int irq, void *dev_id)
 
 	if (buf[0] == 0x0F) {	/* ESD */
 		dev_dbg(&client->dev, "ESD DETECT.... reset!!\n");
-		reset_mms_ts(info);
+#ifdef CONFIG_MACH_M3
+		melfas_dt2w_clear(&info->dt2w);
+#endif
+			reset_mms_ts(info);
 		goto out;
 	}
 
@@ -652,6 +698,14 @@ static irqreturn_t mms_ts_interrupt(int irq, void *dev_id)
 		mms_set_noise_mode(info);
 		goto out;
 	}
+
+#ifdef CONFIG_MACH_M3
+	if (info->dt2w.active) {
+		melfas_dt2w_packet(&info->dt2w, buf, sz, FINGER_EVENT_SZ, true);
+		return IRQ_HANDLED;
+	}
+#endif
+
 
 	for (i = 0; i < sz; i += FINGER_EVENT_SZ) {
 		u8 *tmp = &buf[i];
@@ -674,6 +728,9 @@ static irqreturn_t mms_ts_interrupt(int irq, void *dev_id)
 		if (id >= MAX_FINGERS) {
 			dev_notice(&client->dev, \
 				"finger id error [%d]\n", id);
+#ifdef CONFIG_MACH_M3
+			melfas_dt2w_clear(&info->dt2w);
+#endif
 			reset_mms_ts(info);
 			goto out;
 		}
@@ -2100,9 +2157,19 @@ static ssize_t show_close_tsp_test(struct device *dev,
 {
 	struct mms_ts_info *info = dev_get_drvdata(dev);
 
+#ifdef CONFIG_MACH_M3
+	mutex_lock(&info->dt2w.lock);
+	if (info->dt2w.screen_off) {
+		mutex_unlock(&info->dt2w.lock);
+		return -EBUSY;
+	}
+#endif
 	get_raw_data_all(info, MMS_VSC_CMD_EXIT);
 	info->ft_flag = 0;
 
+#ifdef CONFIG_MACH_M3
+	mutex_unlock(&info->dt2w.lock);
+#endif
 	return snprintf(buf, TSP_BUF_SIZE, "%u\n", 0);
 }
 
@@ -2691,6 +2758,13 @@ static ssize_t store_cmd(struct device *dev, struct device_attribute
 	int param_cnt = 0;
 	int ret;
 
+#ifdef CONFIG_MACH_M3
+	mutex_lock(&info->dt2w.lock);
+	if (info->dt2w.screen_off) {
+		mutex_unlock(&info->dt2w.lock);
+		return -EBUSY;
+	}
+#endif
 	if (info->cmd_is_running == true) {
 		dev_err(&info->client->dev, "tsp_cmd: other cmd is running.\n");
 		goto err_out;
@@ -2764,6 +2838,9 @@ static ssize_t store_cmd(struct device *dev, struct device_attribute
 
 
 err_out:
+#ifdef CONFIG_MACH_M3
+	mutex_unlock(&info->dt2w.lock);
+#endif
 	return count;
 }
 
@@ -2898,6 +2975,10 @@ static DEVICE_ATTR(intensity_logging_off, S_IRUGO, show_intensity_logging_off,
 #endif
 
 static struct attribute *sec_touch_facotry_attributes[] = {
+#ifdef CONFIG_MACH_M3
+	&dev_attr_dt2w_enable.attr,
+	&dev_attr_dt2w_timeout.attr,
+#endif
 		&dev_attr_close_tsp_test.attr,
 		&dev_attr_cmd.attr,
 		&dev_attr_cmd_status.attr,
@@ -2968,6 +3049,12 @@ static int __devinit mms_ts_probe(struct i2c_client *client,
 	}
 	info->irq = -1;
 	mutex_init(&info->lock);
+#ifdef CONFIG_MACH_M3
+	melfas_dt2w_init(&info->dt2w, &client->dev, input_dev,
+		&info->irq, &info->enabled, info,
+		mms_ts_suspend, mms_ts_resume, dt2w_release_all);
+#endif
+
 
 	if (info->pdata) {
 		info->max_x = info->pdata->max_x;
@@ -3075,6 +3162,13 @@ static int __devinit mms_ts_probe(struct i2c_client *client,
 
 	fac_dev_ts = device_create(sec_class,
 			NULL, 0, info, "tsp");
+#ifdef CONFIG_MACH_M3
+	if (IS_ERR(fac_dev_ts)) {
+		ret = PTR_ERR(fac_dev_ts);
+		goto err_dt2w_factory;
+	}
+	info->dt2w_factory_dev = fac_dev_ts;
+#endif
 	if (IS_ERR(fac_dev_ts))
 		dev_err(&client->dev, "Failed to create device for the sysfs\n");
 
@@ -3082,15 +3176,47 @@ static int __devinit mms_ts_probe(struct i2c_client *client,
 				 &sec_touch_factory_attr_group);
 	if (ret)
 		dev_err(&client->dev, "Failed to create sysfs group\n");
+#ifdef CONFIG_MACH_M3
+	if (ret) {
+		device_unregister(info->dt2w_factory_dev);
+		info->dt2w_factory_dev = NULL;
+		goto err_dt2w_factory;
+	}
+#endif
+
 #endif
 	return 0;
 
+#ifdef CONFIG_MACH_M3
+err_dt2w_factory:
+#ifdef CONFIG_FB
+	fb_unregister_client(&info->fb_notif);
+#endif
+	stop_melfas_dt2w(info);
+	if (info->irq >= 0) {
+		free_irq(info->irq, info);
+		info->irq = -1;
+	}
+#endif
 err_config:
+#ifdef CONFIG_MACH_M3
+	stop_melfas_dt2w(info);
+#endif
 	input_unregister_device(input_dev);
+#ifdef CONFIG_MACH_M3
+	/* input_unregister_device already released the input allocation. */
+	goto err_input_alloc;
+#endif
 err_reg_input_dev:
+#ifdef CONFIG_MACH_M3
+	stop_melfas_dt2w(info);
+#endif
 	input_free_device(input_dev);
 err_input_alloc:
 	input_dev = NULL;
+#ifdef CONFIG_MACH_M3
+	stop_melfas_dt2w(info);
+#endif
 	kfree(info);
 err_alloc:
 	return ret;
@@ -3105,6 +3231,15 @@ static int __devexit mms_ts_remove(struct i2c_client *client)
 	fb_unregister_client(&info->fb_notif);
 #endif
 
+#ifdef CONFIG_MACH_M3
+	if (info->dt2w_factory_dev) {
+		sysfs_remove_group(&info->dt2w_factory_dev->kobj,
+				   &sec_touch_factory_attr_group);
+		device_unregister(info->dt2w_factory_dev);
+		info->dt2w_factory_dev = NULL;
+	}
+	stop_melfas_dt2w(info);
+#endif
 	if (info->irq >= 0)
 		free_irq(info->irq, info);
 	input_unregister_device(info->input_dev);
@@ -3175,7 +3310,12 @@ static void mms_ts_fb_suspend(struct mms_ts_info *info)
 	if (info->fb_suspended)
 		return;
 
+#ifdef CONFIG_MACH_M3
+	melfas_dt2w_blank(&info->dt2w);
+#endif
+#ifndef CONFIG_MACH_M3
 	mms_ts_suspend(&info->client->dev);
+#endif
 	info->fb_suspended = true;
 }
 
@@ -3184,7 +3324,12 @@ static void mms_ts_fb_resume(struct mms_ts_info *info)
 	if (!info->fb_suspended)
 		return;
 
+#ifdef CONFIG_MACH_M3
+	melfas_dt2w_unblank(&info->dt2w);
+#endif
+#ifndef CONFIG_MACH_M3
 	mms_ts_resume(&info->client->dev);
+#endif
 	info->fb_suspended = false;
 }
 
