@@ -1066,7 +1066,6 @@ static ssize_t auto_brightness_store(struct device *dev,
 
 static DEVICE_ATTR(auto_brightness, 0644, auto_brightness_show, auto_brightness_store);
 
-#ifdef CONFIG_HAS_EARLYSUSPEND
 static struct lcd_info *g_lcd;
 
 void s6evr02_fb_suspend(void)
@@ -1128,7 +1127,6 @@ void s6evr02_fb_resume(void)
 
 	return ;
 }
-#endif
 
 
 static void s6evr02_read_id(struct lcd_info *lcd, u8 *buf)
