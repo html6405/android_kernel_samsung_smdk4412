@@ -974,6 +974,10 @@ static DEVICE_ATTR(set_config, S_IWUSR,
 #endif
 
 static struct attribute *sec_sysfs_attributes[] = {
+#ifdef CONFIG_MACH_KONA
+	&dev_attr_dt2w_enable.attr,
+	&dev_attr_dt2w_timeout.attr,
+#endif
 	&dev_attr_cmd.attr,
 	&dev_attr_cmd_status.attr,
 	&dev_attr_cmd_result.attr,
