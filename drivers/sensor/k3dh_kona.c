@@ -81,6 +81,7 @@ struct k3dh_data {
 	struct miscdevice k3dh_device;
 	struct mutex read_lock;
 	struct mutex write_lock;
+	struct mutex enable_lock;
 	struct completion data_ready;
 #if defined(CONFIG_MACH_U1) || defined(CONFIG_MACH_TRATS)
 	struct class *acc_class;
@@ -518,6 +519,11 @@ static ssize_t k3dh_enable_store(struct device *dev,
 
 	if (strict_strtoul(buf, 10, &enable))
 		return -EINVAL;
+	/* Sysfs enable is a boolean state, not another open reference. */
+	enable = !!enable;
+	mutex_lock(&data->enable_lock);
+	if (enable == !!atomic_read(&data->enable))
+		goto done;
 	k3dh_open_calibration(data);
 
 	if (enable) {
@@ -535,6 +541,7 @@ static ssize_t k3dh_enable_store(struct device *dev,
 	atomic_set(&data->enable, enable);
 	pr_info("%s, enable = %ld\n", __func__, enable);
 done:
+	mutex_unlock(&data->enable_lock);
 	return count;
 }
 static DEVICE_ATTR(enable,
@@ -842,6 +849,7 @@ static int k3dh_probe(struct i2c_client *client,
 	init_completion(&data->data_ready);
 	mutex_init(&data->read_lock);
 	mutex_init(&data->write_lock);
+	mutex_init(&data->enable_lock);
 	atomic_set(&data->opened, 0);
 
 	/* sensor HAL expects to find /dev/accelerometer */
@@ -1006,6 +1014,7 @@ misc_deregister(&data->k3dh_device);
 err_misc_register:
 	mutex_destroy(&data->read_lock);
 	mutex_destroy(&data->write_lock);
+	mutex_destroy(&data->enable_lock);
 err_read_reg:
 	kfree(data);
 exit:
@@ -1039,6 +1048,7 @@ static int k3dh_remove(struct i2c_client *client)
 	misc_deregister(&data->k3dh_device);
 	mutex_destroy(&data->read_lock);
 	mutex_destroy(&data->write_lock);
+	mutex_destroy(&data->enable_lock);
 	kfree(data);
 
 	return 0;
