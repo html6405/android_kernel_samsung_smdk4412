@@ -464,3 +464,11 @@ config DEBUG_VMALLOC
 	  are the PID and the name of the task requesting vmalloc.
 
 	  Disabling these can result in savings in code size.
+
+config VMAP_LAZY_PURGING_FACTOR
+	int "multiplier to the size of purged vmap areas"
+	default "32"
+	help
+	  It is used as a multiplier to the max VA pages purged in a
+	  single attempt. Products may lower the multiplier to reduce
+	  the amount of virtual space waiting for lazy cleanup.
