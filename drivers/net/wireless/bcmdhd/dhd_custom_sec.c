@@ -1121,6 +1121,17 @@ int dhd_check_module_mac(dhd_pub_t *dhd, struct ether_addr *mac)
 	cis_rw_t *cish = (cis_rw_t *)&cis_buf[8];
 	struct file *fp_mac = NULL;
 
+#ifdef CONFIG_MACH_KONA
+	if (dhd->kona_efs_mac_applied) {
+		/* Keep the existing cache aligned with the running interface. */
+		snprintf(otp_mac_buf, sizeof(otp_mac_buf), "%02X:%02X:%02X:%02X:%02X:%02X\n",
+			 mac->octet[0], mac->octet[1], mac->octet[2],
+			 mac->octet[3], mac->octet[4], mac->octet[5]);
+		ret = 0;
+		goto check_cache;
+	}
+#endif
+
 	cish->source = 0;
 	cish->byteoff = 0;
 	cish->nbytes = sizeof(cis_buf);
@@ -1195,6 +1206,9 @@ int dhd_check_module_mac(dhd_pub_t *dhd, struct ether_addr *mac)
 		}
 	}
 
+#ifdef CONFIG_MACH_KONA
+check_cache:
+#endif
 	fp_mac = filp_open(macfilepath, O_RDONLY, 0);
 	if (!IS_ERR(fp_mac)) {
 		DHD_ERROR(("[WIFI_SEC] Check Mac address in .mac.info \n"));

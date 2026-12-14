@@ -241,6 +241,9 @@ typedef struct dhd_pub {
 	bool iswl;		/* Dongle-resident driver is wl */
 	ulong drv_version;	/* Version of dongle-resident driver */
 	struct ether_addr mac;	/* MAC address obtained from dongle */
+#ifdef CONFIG_MACH_KONA
+	bool kona_efs_mac_applied;
+#endif
 	dngl_stats_t dstats;	/* Stats for dongle-based data */
 
 	/* Additional stats for the bus level */

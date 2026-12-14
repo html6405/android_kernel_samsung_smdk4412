@@ -4860,6 +4860,60 @@ dhd_get_concurrent_capabilites(dhd_pub_t *dhd)
 #endif 
 
 
+#ifdef CONFIG_MACH_KONA
+static bool dhd_kona_parse_efs_mac(const char *text, int len, u8 *mac)
+{
+	if (len != 17 && (len != 18 || text[17] != '\n'))
+		return false;
+
+	return mac_pton(text, mac) && is_valid_ether_addr(mac);
+}
+
+static bool dhd_kona_read_efs_mac(u8 *mac)
+{
+	struct file *fp;
+	char text[19] = { 0 };
+	int len = 0;
+
+	fp = filp_open("/efs/wifi/.mac.cob",
+		       O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
+	if (IS_ERR(fp))
+		return false;
+
+	if (S_ISREG(fp->f_path.dentry->d_inode->i_mode))
+		len = kernel_read(fp, 0, text, sizeof(text));
+	filp_close(fp, NULL);
+
+	return dhd_kona_parse_efs_mac(text, len, mac);
+}
+
+static void dhd_kona_apply_efs_mac(dhd_pub_t *dhd)
+{
+	static const u8 dummy_mac[ETH_ALEN] =
+		{ 0x00, 0x90, 0x4c, 0xc5, 0x12, 0x38 };
+	u8 mac[ETH_ALEN];
+	char buf[32] = { 0 };
+	int ret;
+
+	if (memcmp(dhd->mac.octet, dummy_mac, ETH_ALEN) ||
+	    !dhd_kona_read_efs_mac(mac) || !memcmp(mac, dummy_mac, ETH_ALEN))
+		return;
+
+	bcm_mkiovar("cur_etheraddr", mac, ETH_ALEN, buf, sizeof(buf));
+	ret = dhd_wl_ioctl_cmd(dhd, WLC_SET_VAR, buf, sizeof(buf), TRUE, 0);
+	if (ret < 0) {
+		DHD_ERROR(("%s: firmware rejected Kona EFS address: %d\n",
+			   __func__, ret));
+		return;
+	}
+
+	memcpy(dhd->mac.octet, mac, ETH_ALEN);
+	dhd->kona_efs_mac_applied = true;
+	DHD_ERROR(("%s: applied Kona EFS address before association\n",
+		   __func__));
+}
+#endif
+
 int
 dhd_preinit_ioctls(dhd_pub_t *dhd)
 {
@@ -5005,6 +5059,9 @@ dhd_preinit_ioctls(dhd_pub_t *dhd)
 #endif /* ENABLE_MAX_DTIM_IN_SUSPEND */
 	DHD_TRACE(("Enter %s\n", __FUNCTION__));
 	dhd->op_mode = 0;
+#ifdef CONFIG_MACH_KONA
+	dhd->kona_efs_mac_applied = false;
+#endif
 #ifdef CUSTOMER_HW4
 	if (!dhd_validate_chipid(dhd)) {
 		DHD_ERROR(("%s: CONFIG_BCMXXX and CHIP ID(%x) is mismatched\n",
@@ -5048,6 +5105,9 @@ dhd_preinit_ioctls(dhd_pub_t *dhd)
 		}
 		/* Update public MAC address after reading from Firmware */
 		memcpy(dhd->mac.octet, buf, ETHER_ADDR_LEN);
+#ifdef CONFIG_MACH_KONA
+		dhd_kona_apply_efs_mac(dhd);
+#endif
 
 #ifdef GET_CUSTOM_MAC_ENABLE
 	}
