@@ -431,6 +431,7 @@ struct samsung_battery_platform_data {
 
 	/* charge current */
 	unsigned int in_curr_limit;
+	unsigned int usb_input_limit; /* mA, zero uses the general limit */
 	unsigned int chg_curr_ta;
 	unsigned int chg_curr_usb;
 	unsigned int chg_curr_cdp;

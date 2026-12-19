@@ -1126,6 +1126,9 @@ static void battery_charge_control(struct battery_info *info,
 
 	/* input current limit */
 	in_curr = MIN(in_curr, info->pdata->in_curr_limit);
+	if (info->cable_type == POWER_SUPPLY_TYPE_USB &&
+	    info->pdata->usb_input_limit)
+		in_curr = MIN(in_curr, info->pdata->usb_input_limit);
 
 	/* check charge input before and after */
 	if (info->input_current == ((in_curr / 20) * 20)) {

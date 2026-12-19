@@ -789,6 +789,9 @@ static struct samsung_battery_platform_data samsung_battery_pdata = {
 	.voltage_max = 4300000,
 	.voltage_min = 3400000,
 	.in_curr_limit = 1800,
+#ifdef CONFIG_MACH_KONA_EUR_LTE
+	.usb_input_limit = 500,
+#endif
 
 	/* charging current */
 	.chg_curr_ta = 1800,
