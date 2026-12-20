@@ -30,8 +30,9 @@ int notrace unwind_frame(struct stackframe *frame)
 	low = frame->sp;
 	high = ALIGN(low, THREAD_SIZE);
 
-	/* check current frame pointer is within bounds */
-	if (fp < (low + 12) || fp + 4 >= high)
+	/* Validate ordering before subtracting so bad pointers cannot wrap. */
+	if (!IS_ALIGNED(fp, sizeof(unsigned long)) ||
+	    fp < low || fp >= high || fp - low < 12 || high - fp <= 4)
 		return -EINVAL;
 
 	/* restore the registers from the stack frame */
