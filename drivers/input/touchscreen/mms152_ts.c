@@ -50,8 +50,8 @@
 
 #include <linux/platform_data/mms152_ts.h>
 
-#if defined(CONFIG_MACH_T0_EUR_LTE) && defined(CONFIG_FB) && \
-	!defined(CONFIG_INPUT_FBSUSPEND)
+#if (defined(CONFIG_MACH_T0_EUR_LTE) || defined(CONFIG_MACH_T0_EUR_OPEN)) && \
+	defined(CONFIG_FB) && !defined(CONFIG_INPUT_FBSUSPEND)
 #define MMS152_DT2W
 #include "melfas_dt2w.h"
 #endif
