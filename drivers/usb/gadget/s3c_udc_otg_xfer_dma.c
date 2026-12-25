@@ -110,9 +110,15 @@ static int setdma_rx(struct s3c_ep *ep, struct s3c_request *req)
 
 	length = req->req.length - req->req.actual;
 
-	req->req.dma = dma_map_single(dev, buf,
-				length, DMA_FROM_DEVICE);
-	req->mapped = 1;
+	if (ep->ep_type == ep_bulk_out && ep_num < S3C_MAX_ENDPOINTS &&
+	    length && length <= RX_GUARD_BYTES) {
+		ep->rx_owner = req;
+		req->req.dma = udc->rx_guard_dma + ep_num * RX_GUARD_BYTES;
+		req->mapped = 0;
+	} else {
+		req->req.dma = dma_map_single(dev, buf, length, DMA_FROM_DEVICE);
+		req->mapped = 1;
+	}
 
 	if (length == 0)
 		pktcnt = 1;
@@ -121,7 +127,7 @@ static int setdma_rx(struct s3c_ep *ep, struct s3c_request *req)
 
 	ctrl =  __raw_readl(udc->regs + S3C_UDC_OTG_DOEPCTL(ep_num));
 
-	__raw_writel(virt_to_phys(buf), udc->regs + S3C_UDC_OTG_DOEPDMA(ep_num));
+	writel(req->req.dma, udc->regs + S3C_UDC_OTG_DOEPDMA(ep_num));
 	__raw_writel((pktcnt<<19) | (length<<0),
 		udc->regs + S3C_UDC_OTG_DOEPTSIZ(ep_num));
 	__raw_writel(DEPCTL_EPENA | DEPCTL_CNAK | ctrl,
@@ -220,7 +226,19 @@ static void complete_rx(struct s3c_udc *dev, u8 ep_num)
 	else
 		xfer_size = (ep_tsr & 0x7fff);
 
-	__dma_single_cpu_to_dev(req->req.buf, req->req.length, DMA_FROM_DEVICE);
+	if (ep->rx_owner == req) {
+		if (req->req.actual > req->req.length ||
+		    xfer_size > req->req.length - req->req.actual) {
+			done(ep, req, -EIO);
+			return;
+		}
+		rmb();
+		memcpy(req->req.buf + req->req.actual,
+		       dev->rx_guard + ep_num * RX_GUARD_BYTES,
+		       req->req.length - req->req.actual - xfer_size);
+	} else {
+		__dma_single_cpu_to_dev(req->req.buf, req->req.length, DMA_FROM_DEVICE);
+	}
 	xfer_length = req->req.length - xfer_size;
 	req->req.actual += min(xfer_length, req->req.length - req->req.actual);
 	is_short = (xfer_length < ep->ep.maxpacket);
@@ -603,6 +621,14 @@ static int s3c_queue(struct usb_ep *_ep, struct usb_request *_req,
 
 	spin_lock_irqsave(&dev->lock, flags);
 
+	if (ep->rx_blocked) {
+		if (readl(dev->regs + S3C_UDC_OTG_DOEPCTL(ep_num)) & DEPCTL_EPENA) {
+			spin_unlock_irqrestore(&dev->lock, flags);
+			return -ESHUTDOWN;
+		}
+		writel(EPDISBLD | TRANSFER_DONE, dev->regs + S3C_UDC_OTG_DOEPINT(ep_num));
+		ep->rx_blocked = false;
+	}
 	_req->status = -EINPROGRESS;
 	_req->actual = 0;
 

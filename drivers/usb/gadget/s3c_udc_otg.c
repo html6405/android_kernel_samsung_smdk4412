@@ -215,6 +215,68 @@ udc_proc_read(char *page, char **start, off_t off, int count,
 
 #endif	/* CONFIG_USB_GADGET_DEBUG_FILES */
 
+/*
+ * Protect the short bulk OUT receive used by legacy FunctionFS. An interrupted
+ * read may free its buffer immediately after dequeue. Keep the hardware target
+ * controller-owned even if the disable handshake times out.
+ */
+#define RX_GUARD_BYTES 512
+#define RX_POOL_BYTES (S3C_MAX_ENDPOINTS * RX_GUARD_BYTES)
+#define RX_SET_GOUT_NAK BIT(9)
+#define RX_CLEAR_GOUT_NAK BIT(10)
+#define RX_GOUT_NAK_STATUS BIT(3)
+
+static bool rx_wait(void __iomem *reg, u32 mask, bool set)
+{
+	unsigned int i;
+
+	for (i = 0; i < 250; i++) {
+		if (!!(readl(reg) & mask) == set)
+			return true;
+		udelay(1);
+	}
+	return false;
+}
+
+/* Called with dev->lock held. Do not clear another caller's global NAK. */
+static bool rx_stop(struct s3c_ep *ep)
+{
+	struct s3c_udc *dev = ep->dev;
+	unsigned int n = ep_index(ep);
+	void __iomem *dctl = dev->regs + S3C_UDC_OTG_DCTL;
+	void __iomem *ctl = dev->regs + S3C_UDC_OTG_DOEPCTL(n);
+	void __iomem *irq = dev->regs + S3C_UDC_OTG_DOEPINT(n);
+	u32 before = readl(ctl), val, pending;
+	bool own_nak = false, ok = true;
+
+	if (before & DEPCTL_EPENA) {
+		val = readl(dctl);
+		if (!(val & RX_GOUT_NAK_STATUS)) {
+			own_nak = true;
+			writel(val | RX_SET_GOUT_NAK, dctl);
+		}
+		ok = rx_wait(dev->regs + S3C_UDC_OTG_GINTSTS, INT_GOUTNakEff, true);
+		val = readl(ctl);
+		if (ok && (val & DEPCTL_EPENA)) {
+			writel(EPDISBLD, irq);
+			writel(val | DEPCTL_EPDIS | DEPCTL_SNAK, ctl);
+			ok = rx_wait(irq, EPDISBLD, true);
+		}
+	}
+
+	pending = readl(irq);
+	val = readl(ctl);
+	if (val & DEPCTL_EPENA)
+		ok = false;
+	if (ok)
+		writel(pending & (EPDISBLD | TRANSFER_DONE), irq);
+	if (own_nak) {
+		writel((readl(dctl) & ~RX_SET_GOUT_NAK) | RX_CLEAR_GOUT_NAK, dctl);
+		readl(dctl);
+	}
+	return ok;
+}
+
 #include "s3c_udc_otg_xfer_dma.c"
 
 /*
@@ -463,6 +525,11 @@ static void done(struct s3c_ep *ep, struct s3c_request *req, int status)
 	DEBUG("%s: %s %p, req = %p, stopped = %d\n",
 		__func__, ep->ep.name, ep, &req->req, stopped);
 
+	if (ep->rx_owner == req) {
+		if (status < 0)
+			ep->rx_blocked = !rx_stop(ep);
+		ep->rx_owner = NULL;
+	}
 	list_del_init(&req->queue);
 
 	if (likely(req->req.status == -EINPROGRESS))
@@ -817,6 +884,7 @@ static int s3c_dequeue(struct usb_ep *_ep, struct usb_request *_req)
 	struct s3c_ep *ep;
 	struct s3c_request *req;
 	unsigned long flags;
+	bool was_active;
 
 	DEBUG("%s: %p\n", __func__, _ep);
 
@@ -836,7 +904,13 @@ static int s3c_dequeue(struct usb_ep *_ep, struct usb_request *_req)
 		return -EINVAL;
 	}
 
+	was_active = ep->rx_owner == req;
 	done(ep, req, -ECONNRESET);
+	if (was_active && !ep->rx_blocked && ep->desc && !ep->stopped &&
+	    !list_empty(&ep->queue)) {
+		req = list_first_entry(&ep->queue, struct s3c_request, queue);
+		setdma_rx(ep, req);
+	}
 
 	spin_unlock_irqrestore(&ep->dev->lock, flags);
 	return 0;
@@ -1227,6 +1301,9 @@ static int s3c_udc_probe(struct platform_device *pdev)
 	unsigned int irq;
 	int retval;
 
+	/* sec_charger_cb casts platform driver data to usb_gadget. */
+	BUILD_BUG_ON(offsetof(struct s3c_udc, gadget) != 0);
+
 	if (!pdev) {
 		pr_err("%s: pdev is null\n", __func__);
 		return -EINVAL;
@@ -1317,6 +1394,16 @@ static int s3c_udc_probe(struct platform_device *pdev)
 		goto err_clk;
 	}
 
+	dev->rx_guard = dma_alloc_coherent(&pdev->dev, RX_POOL_BYTES,
+					   &dev->rx_guard_dma, GFP_KERNEL);
+	if (!dev->rx_guard) {
+		dma_free_coherent(&pdev->dev,
+				sizeof(struct usb_ctrlrequest)*BACK2BACK_SIZE,
+				dev->usb_ctrl, dev->usb_ctrl_dma);
+		retval = -ENOMEM;
+		goto err_clk;
+	}
+
 	create_proc_files();
 
 	INIT_DELAYED_WORK(&dev->usb_ready_work, usb_ready);
@@ -1344,6 +1431,8 @@ static int s3c_udc_remove(struct platform_device *pdev)
 
 	remove_proc_files();
 	usb_gadget_unregister_driver(dev->driver);
+	dma_free_coherent(&pdev->dev, RX_POOL_BYTES, dev->rx_guard,
+			  dev->rx_guard_dma);
 	clk_put(dev->clk);
 	if (dev->usb_ctrl)
 		dma_free_coherent(&pdev->dev,

@@ -107,6 +107,9 @@ struct s3c_ep {
 	u8 bEndpointAddress;
 	u8 bmAttributes;
 
+	/* Controller lock protects the active OUT transfer on this endpoint. */
+	struct s3c_request *rx_owner;
+	bool rx_blocked;
 	ep_type_t ep_type;
 	u32 fifo;
 #ifdef CONFIG_USB_GADGET_S3C_FS
@@ -147,6 +150,9 @@ struct s3c_udc {
 	int is_usb_ready;
 	struct delayed_work	usb_ready_work;
 	struct mutex		mutex;
+
+	void *rx_guard;
+	dma_addr_t rx_guard_dma;
 };
 
 extern struct s3c_udc *the_controller;
