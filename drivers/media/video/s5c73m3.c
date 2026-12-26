@@ -3465,7 +3465,7 @@ out:
 	if (buf != NULL)
 		vfree(buf);
 
-	if (fp !=  NULL)
+	if (!IS_ERR_OR_NULL(fp))
 		filp_close(fp, current->files);
 
 	set_fs(old_fs);

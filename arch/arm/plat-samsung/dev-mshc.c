@@ -82,6 +82,16 @@ void s3c_mshci_set_platdata(struct s3c_mshci_platdata *pd)
 		set->host_caps |= pd->host_caps;
 	if (pd->host_caps2)
 		set->host_caps2 |= pd->host_caps2;
+#ifdef CONFIG_MACH_MIDAS
+	/*
+	 * The legacy packed-read retry path can outlive its request after
+	 * an eMMC timeout. Keep normal multi-block I/O and CMD23 available.
+	 */
+	if (set->host_caps2 & MMC_CAP2_PACKED_CMD) {
+		set->host_caps2 &= ~(MMC_CAP2_PACKED_CMD | MMC_CAP2_ADAPT_PACKED);
+		pr_info("mshci: disabled packed eMMC commands on Midas\n");
+	}
+#endif
 	if (soc_is_exynos4210()) {
 		if (pd->host_caps && samsung_rev() < EXYNOS4210_REV_1_1) {
 			printk(KERN_INFO "MSHC: This exynos4 is EVT1.0. "

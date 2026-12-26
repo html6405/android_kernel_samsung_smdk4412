@@ -2576,6 +2576,10 @@ static void __init exynos4_reserve_mem(void)
 			.size = CONFIG_VIDEO_SAMSUNG_MEMSIZE_FIMC1 * SZ_1K,
 #if defined(CONFIG_MACH_GC1)
 			.start = 0x5ec00000,
+#elif defined(CONFIG_MACH_M0) || defined(CONFIG_MACH_M3) || \
+	defined(CONFIG_MACH_T0_EUR_LTE) || defined(CONFIG_MACH_T0_EUR_OPEN)
+			/* The FIMC0 pool can overlap the legacy fixed address. */
+			.start = 0,
 #else
 			.start = 0x65c00000,
 #endif

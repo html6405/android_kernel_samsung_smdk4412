@@ -808,13 +808,17 @@ static int __init early_vmalloc(char *arg)
 {
 	unsigned long vmalloc_reserve = memparse(arg, NULL);
 	/*
-	 * Ignore the legacy Samsung bootloader vmalloc=144M argument.
-	 * Some devices may use different vmalloc values, so only ignore
-	 * the known 144M value and keep the 240M kernel default instead.
+	 * Keep the 240M kernel default for legacy Samsung bootloader values.
+	 * The I9305 bootloader reserves 176M instead of the usual 144M.
+	 * Other explicit vmalloc values remain valid.
 	 */
-	if (vmalloc_reserve == (144 << 20)) {
+	if (vmalloc_reserve == (144 << 20) ||
+	    (vmalloc_reserve == (176 << 20) &&
+	     (IS_ENABLED(CONFIG_MACH_M0) || IS_ENABLED(CONFIG_MACH_M3) ||
+	      IS_ENABLED(CONFIG_MACH_T0)))) {
 		printk(KERN_INFO
-			"Ignoring legacy bootloader vmalloc=144M, using 240MB default\n");
+			"Ignoring legacy bootloader vmalloc=%luM, using 240MB default\n",
+			vmalloc_reserve >> 20);
 		return 0;
 	}
 

@@ -8,6 +8,9 @@
  * published by the Free Software Foundation.
  */
 
+#if defined(CONFIG_MACH_M3) || defined(CONFIG_MACH_T0_EUR_LTE)
+#include <linux/mutex.h>
+#endif
 #include <linux/i2c.h>
 
 #include <linux/err.h>
@@ -1417,19 +1420,34 @@ int melfas_get_lcdtype(void)
 	return get_lcd_type;
 }
 struct tsp_callbacks *charger_callbacks;
+#ifdef CONFIG_MACH_T0_EUR_LTE
+static DEFINE_MUTEX(melfas_note_callback_lock);
+#endif
 struct tsp_callbacks {
 	void (*inform_charger)(struct tsp_callbacks *, bool);
 };
 
 void tsp_charger_infom(bool en)
 {
+#ifdef CONFIG_MACH_T0_EUR_LTE
+	mutex_lock(&melfas_note_callback_lock);
+#endif
 	if (charger_callbacks && charger_callbacks->inform_charger)
 		charger_callbacks->inform_charger(charger_callbacks, en);
+#ifdef CONFIG_MACH_T0_EUR_LTE
+	mutex_unlock(&melfas_note_callback_lock);
+#endif
 }
 
 static void melfas_register_callback(void *cb)
 {
+#ifdef CONFIG_MACH_T0_EUR_LTE
+	mutex_lock(&melfas_note_callback_lock);
+#endif
 	charger_callbacks = cb;
+#ifdef CONFIG_MACH_T0_EUR_LTE
+	mutex_unlock(&melfas_note_callback_lock);
+#endif
 	pr_debug("[TSP] melfas_register_callback\n");
 }
 
@@ -2187,20 +2205,38 @@ int melfas_get_lcdtype(void)
 	return get_lcd_type;
 }
 struct tsp_callbacks *charger_callbacks;
+#ifdef CONFIG_MACH_M3
+static DEFINE_MUTEX(melfas_callback_lock);
+#endif
+
 struct tsp_callbacks {
 	void (*inform_charger)(struct tsp_callbacks *, bool);
 };
 
 void tsp_charger_infom(bool en)
 {
+#ifdef CONFIG_MACH_M3
+	mutex_lock(&melfas_callback_lock);
+#endif
+
 	if (charger_callbacks && charger_callbacks->inform_charger)
 		charger_callbacks->inform_charger(charger_callbacks, en);
+#ifdef CONFIG_MACH_M3
+	mutex_unlock(&melfas_callback_lock);
+#endif
 }
 
 static void melfas_register_callback(void *cb)
 {
+#ifdef CONFIG_MACH_M3
+	mutex_lock(&melfas_callback_lock);
+#endif
+
 	charger_callbacks = cb;
 	pr_debug("[TSP] melfas_register_callback\n");
+#ifdef CONFIG_MACH_M3
+	mutex_unlock(&melfas_callback_lock);
+#endif
 }
 
 static struct melfas_tsi_platform_data mms_ts_pdata = {
